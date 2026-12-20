@@ -1,4 +1,5 @@
 import dspy
+import logging
 import os
 from dataclasses import dataclass, field, asdict
 from typing import List, Union, Literal, Optional, Dict
@@ -19,6 +20,8 @@ from ..interface import LMConfigs, Agent
 from ..logging_wrapper import LoggingWrapper
 from ..lm import LitellmModel
 from ..rm import BingSearch
+
+logger = logging.getLogger(__name__)
 
 
 class CollaborativeStormLMConfigs(LMConfigs):
@@ -422,14 +425,19 @@ class DiscourseManager:
             >= self.runner_argument.moderator_override_N_consecutive_answering_turn
         )
 
-    def _parse_expert_names_to_agent(self, expert_descriptions: Union[str, List[str]]):
-        if type(expert_descriptions) == str:
+    def _parse_expert_names_to_agent(
+        self, expert_descriptions: Union[str, List[str]]
+    ) -> List[CoStormExpert]:
+        if isinstance(expert_descriptions, str):
             expert_descriptions = [expert_descriptions]
-        agents: CoStormExpert = []
-        for expert_name in expert_descriptions:
-            role_name, role_description = expert_name.split(":")
+        agents: List[CoStormExpert] = []
+        for index, entry in enumerate(expert_descriptions, start=1):
+            role_name, _, role_description = entry.partition(":")
             role_name = role_name.strip()
             role_description = role_description.strip()
+            if not role_name or not role_description:
+                logger.warning("Skipping malformed Co-STORM expert entry %d", index)
+                continue
             new_costorm_expert = CoStormExpert(
                 topic=self.runner_argument.topic,
                 role_name=role_name,
@@ -450,7 +458,11 @@ class DiscourseManager:
             focus=focus,
             num_experts=self.runner_argument.max_num_round_table_experts,
         ).experts
-        self.experts = self._parse_expert_names_to_agent(expert_names)
+        experts = self._parse_expert_names_to_agent(expert_names)
+        if experts:
+            self.experts = experts
+        else:
+            logger.warning("No valid Co-STORM experts; keeping the current expert list")
 
     def _is_last_turn_questioning(self, conversation_history: List[ConversationTurn]):
         return conversation_history and conversation_history[-1].utterance_type in [
@@ -486,7 +498,8 @@ class DiscourseManager:
         else:
             next_turn_policy.agent = self.general_knowledge_provider
             if (
-                not self._is_last_turn_questioning(conversation_history)
+                self.experts
+                and not self._is_last_turn_questioning(conversation_history)
                 and not self.runner_argument.disable_multi_experts
             ):
                 if dry_run:
