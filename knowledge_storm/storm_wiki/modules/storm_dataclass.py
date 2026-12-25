@@ -18,11 +18,15 @@ class DialogueTurn:
         user_utterance: str = None,
         search_queries: Optional[List[str]] = None,
         search_results: Optional[List[Union[Information, Dict]]] = None,
+        source_turn_ids: Optional[List[int]] = None,
     ):
         self.agent_utterance = agent_utterance
         self.user_utterance = user_utterance
         self.search_queries = search_queries
         self.search_results = search_results
+        self.source_turn_ids = (
+            list(source_turn_ids) if source_turn_ids is not None else None
+        )
 
         if self.search_results:
             for idx in range(len(self.search_results)):
@@ -35,14 +39,19 @@ class DialogueTurn:
         """
         Returns a json object that contains all information inside `self`
         """
-        return OrderedDict(
+        logged = OrderedDict(
             {
                 "agent_utterance": self.agent_utterance,
                 "user_utterance": self.user_utterance,
                 "search_queries": self.search_queries,
-                "search_results": [data.to_dict() for data in self.search_results],
+                "search_results": [
+                    data.to_dict() for data in (self.search_results or [])
+                ],
             }
         )
+        if self.source_turn_ids is not None:
+            logged["source_turn_ids"] = self.source_turn_ids
+        return logged
 
 
 class StormInformationTable(InformationTable):

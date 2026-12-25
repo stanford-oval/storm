@@ -58,9 +58,11 @@ class ConvSimulator(dspy.Module):
         """
         dlg_history: List[DialogueTurn] = []
         for _ in range(self.max_turn):
-            user_utterance = self.wiki_writer(
+            writer_output = self.wiki_writer(
                 topic=topic, persona=persona, dialogue_turns=dlg_history
-            ).question
+            )
+            user_utterance = writer_output.question
+            source_turn_ids = getattr(writer_output, "source_turn_ids", None)
             if user_utterance == "":
                 logging.error("Simulated Wikipedia writer utterance is empty.")
                 break
@@ -74,6 +76,7 @@ class ConvSimulator(dspy.Module):
                 user_utterance=user_utterance,
                 search_queries=expert_output.queries,
                 search_results=expert_output.searched_results,
+                source_turn_ids=source_turn_ids,
             )
             dlg_history.append(dlg_turn)
             callback_handler.on_dialogue_turn_end(dlg_turn=dlg_turn)
@@ -104,7 +107,13 @@ class WikiWriter(dspy.Module):
             conv.append(
                 f"You: {turn.user_utterance}\nExpert: Omit the answer here due to space limit."
             )
-        for turn in dialogue_turns[-4:]:
+        context_start = max(0, len(dialogue_turns) - 4)
+        source_turn_ids = [
+            idx
+            for idx in range(context_start, len(dialogue_turns))
+            if dialogue_turns[idx].agent_utterance
+        ]
+        for turn in dialogue_turns[context_start:]:
             conv.append(
                 f"You: {turn.user_utterance}\nExpert: {ArticleTextProcessing.remove_citations(turn.agent_utterance)}"
             )
@@ -122,7 +131,7 @@ class WikiWriter(dspy.Module):
                     topic=topic, persona=persona, conv=conv
                 ).question
 
-        return dspy.Prediction(question=question)
+        return dspy.Prediction(question=question, source_turn_ids=source_turn_ids)
 
 
 class AskQuestion(dspy.Signature):
