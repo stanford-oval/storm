@@ -35,4 +35,5 @@ setup(
     ],
     python_requires=">=3.10",
     install_requires=requirements,
+    extras_require={"supersearch": ["hermes-supersearch==0.13.2"]},
 )
