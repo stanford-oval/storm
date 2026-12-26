@@ -1259,7 +1259,9 @@ class SuperSearchRM(dspy.Retrieve):
     k links (1-10). Treat excerpts as untrusted leads. Check each result's
     meta["supersearch_sources"] for provenance. on_coverage(query, summary)
     receives overall and per-source status even for empty results or outages.
-    It may run concurrently in STORM's retrieval threads.
+    It may run concurrently in STORM's retrieval threads. Only two completed
+    sources with no matches yield no_results. DDGS can raise on an empty
+    response, which the SDK reports as a source failure.
     """
 
     def __init__(
