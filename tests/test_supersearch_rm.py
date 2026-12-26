@@ -180,9 +180,22 @@ class SuperSearchTest(unittest.TestCase):
             release.set()
             self.assertTrue(done.wait(1))
 
+    def test_blank_generated_queries_do_not_abort_retrieval(self):
+        self.web.return_value = [
+            {"href": "https://example.org", "title": "A", "body": "B"}
+        ]
+        host = Retriever(self.rm, max_thread=2)
+        hits = host.retrieve(["", "solar cells", "  "])
+        self.assertEqual([hit.meta["query"] for hit in hits], ["solar cells"])
+        self.assertEqual(host.collect_and_reset_rm_usage(), {"SuperSearchRM": 1})
+        self.assertEqual(list(self.coverage), ["solar cells"])
+        self.web.assert_called_once()
+        self.http.assert_called_once()
+
     def test_no_ambiguous_input_or_automatic_auth(self):
-        with self.assertRaises(ValueError):
-            self.rm(["valid", " "])
+        for invalid in (" ", ["valid", None]):
+            with self.assertRaises(ValueError):
+                self.rm(invalid)
         for key in ("NETRC", "DDGS_PROXY"):
             with patch.dict(os.environ, {key: "test"}):
                 with self.assertRaises(RuntimeError):

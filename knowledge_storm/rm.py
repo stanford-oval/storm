@@ -1244,9 +1244,22 @@ class AzureAISearch(dspy.Retrieve):
 class SuperSearchRM(dspy.Retrieve):
     """Interleave public web snippets and arXiv abstracts, without fetching pages.
 
-    Each query gets one shared deadline and up to k citations. STORM can run
-    multiple queries concurrently. on_coverage(query, summary) is called in
-    the requesting thread even for an empty result or a source outage.
+    Install from this checkout with pip install '.[supersearch]'. For example:
+
+        rm = SuperSearchRM(k=3, public_queries=True,
+                           on_coverage=lambda query, summary: print(summary))
+        hits = rm("perovskite solar cells")
+
+    Use only for public topics. Even model-generated queries go to DDGS
+    metasearch and arXiv. No search key is needed. Run without proxy settings
+    or netrc files. SuperSearch may reuse DDGS results for 24 hours. Cached
+    queries and results can remain on disk until cleared.
+
+    Each query gets one shared search deadline (up to 15 seconds) and at most
+    k links (1-10). Treat excerpts as untrusted leads. Check each result's
+    meta["supersearch_sources"] for provenance. on_coverage(query, summary)
+    receives overall and per-source status even for empty results or outages.
+    It may run concurrently in STORM's retrieval threads.
     """
 
     def __init__(
@@ -1347,15 +1360,17 @@ class SuperSearchRM(dspy.Retrieve):
     def forward(
         self, query_or_queries: Union[str, List[str]], exclude_urls: List[str] = None
     ):
-        queries = (
-            [query_or_queries]
-            if isinstance(query_or_queries, str)
-            else query_or_queries
-        )
-        if not isinstance(queries, list) or not all(
-            isinstance(q, str) and q.strip() for q in queries
+        if isinstance(query_or_queries, str) and query_or_queries.strip():
+            queries = [query_or_queries]
+        elif isinstance(query_or_queries, list) and all(
+            isinstance(q, str) for q in query_or_queries
         ):
-            raise ValueError("Expected a query or a list of nonempty query strings")
+            # Both runners can split generated queries into blank lines.
+            queries = [q for q in query_or_queries if q.strip()]
+            if not queries:
+                return []
+        else:
+            raise ValueError("Expected a nonempty query or a list of query strings")
 
         # Requests uses netrc automatically, and DDGS accepts an environment
         # proxy. Do not silently use either in a shared STORM process.
