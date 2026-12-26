@@ -1,5 +1,8 @@
 import logging
 import os
+from itertools import zip_longest
+from threading import Lock
+from urllib.parse import urlsplit
 from typing import Callable, Union, List
 
 import backoff
@@ -1236,3 +1239,177 @@ class AzureAISearch(dspy.Retrieve):
                 logging.error(f"Error occurs when searching query {query}: {e}")
 
         return collected_results
+
+
+class SuperSearchRM(dspy.Retrieve):
+    """Interleave public web snippets and arXiv abstracts, without fetching pages.
+
+    Install from this checkout with pip install '.[supersearch]'. For example:
+
+        rm = SuperSearchRM(k=3, public_queries=True,
+                           on_coverage=lambda query, summary: print(summary))
+        hits = rm("perovskite solar cells")
+
+    Use only for public topics. Even model-generated queries go to DDGS
+    metasearch and arXiv. No search key is needed. Run without proxy settings
+    or netrc files. SuperSearch may reuse DDGS results for 24 hours. Cached
+    queries and results can remain on disk until cleared.
+
+    Each query gets one shared search deadline (up to 15 seconds) and at most
+    k links (1-10). Treat excerpts as untrusted leads. Check each result's
+    meta["supersearch_sources"] for provenance. on_coverage(query, summary)
+    receives overall and per-source status even for empty results or outages.
+    It may run concurrently in STORM's retrieval threads. Only two completed
+    sources with no matches yield no_results. DDGS can raise on an empty
+    response, which the SDK reports as a source failure.
+    """
+
+    def __init__(
+        self,
+        k=3,
+        is_valid_source: Callable = None,
+        *,
+        public_queries=False,
+        deadline_seconds=15,
+        on_coverage: Callable = None,
+    ):
+        from importlib.metadata import PackageNotFoundError, version
+
+        if public_queries is not True:
+            raise ValueError(
+                "Set public_queries=True only for public DDGS/arXiv queries"
+            )
+        if type(k) is not int or not 1 <= k <= 10:
+            raise ValueError("k must be an integer from 1 to 10")
+        if type(deadline_seconds) not in (int, float) or not 0 < deadline_seconds <= 15:
+            raise ValueError("deadline_seconds must be in (0, 15]")
+        try:
+            if version("hermes-supersearch") != "0.13.2":
+                raise ImportError
+            from supersearch import fanout_search
+        except (PackageNotFoundError, ImportError) as err:
+            raise ImportError(
+                "SuperSearchRM requires pip install hermes-supersearch==0.13.2"
+            ) from err
+
+        super().__init__(k=k)
+        self._search = fanout_search
+        self.is_valid_source = is_valid_source
+        self.deadline_seconds = deadline_seconds
+        self.on_coverage = on_coverage
+        self.usage = 0
+        self._lock = Lock()
+
+    def get_usage_and_reset(self):
+        with self._lock:
+            usage, self.usage = self.usage, 0
+        return {"SuperSearchRM": usage}
+
+    @staticmethod
+    def _text(value, limit):
+        # Keep untrusted text on one line. Don't let markup or citation
+        # markers from a search result become part of STORM's prompt format.
+        text = "".join(c if c.isprintable() else " " for c in value[: 2 * limit])
+        text = " ".join(text.split())[:limit]
+        return text.translate(str.maketrans("<>[]", "‹›()"))
+
+    def _results(self, hits, excluded):
+        groups = {"ddg": [], "arxiv": []}
+        for hit in hits:
+            url = hit["url"]
+            if url in excluded or any(
+                c.isspace() or not c.isprintable() or c in '\\<>"' for c in url
+            ):
+                continue
+            try:
+                parsed = urlsplit(url)
+                if (
+                    parsed.scheme not in ("http", "https")
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.port == 0
+                ):
+                    continue
+            except ValueError:
+                continue
+            if self.is_valid_source is not None and not self.is_valid_source(url):
+                continue
+            title = self._text(hit["title"], 200)
+            snippet = self._text(hit["snippet"], 500)
+            if not title or not snippet:
+                continue
+            sources = hit["sources"]
+            groups[sources[0]].append(
+                {
+                    "url": url,
+                    "title": title,
+                    "description": snippet,
+                    "snippets": [
+                        f"Untrusted excerpt ({', '.join(sources)}): {snippet}"
+                    ],
+                    "meta": {"supersearch_sources": sources},
+                }
+            )
+        # fanout_search deduplicates URLs, then groups by source. Don't let
+        # a full first page of web hits crowd out the research results.
+        return [
+            item
+            for pair in zip_longest(*groups.values())
+            for item in pair
+            if item is not None
+        ][: self.k]
+
+    def forward(
+        self, query_or_queries: Union[str, List[str]], exclude_urls: List[str] = None
+    ):
+        if isinstance(query_or_queries, str) and query_or_queries.strip():
+            queries = [query_or_queries]
+        elif isinstance(query_or_queries, list) and all(
+            isinstance(q, str) for q in query_or_queries
+        ):
+            # Both runners can split generated queries into blank lines.
+            queries = [q for q in query_or_queries if q.strip()]
+            if not queries:
+                return []
+        else:
+            raise ValueError("Expected a nonempty query or a list of query strings")
+
+        # Requests uses netrc automatically, and DDGS accepts an environment
+        # proxy. Do not silently use either in a shared STORM process.
+        if any(
+            k.lower()
+            in {"netrc", "ddgs_proxy", "https_proxy", "http_proxy", "all_proxy"}
+            for k in os.environ
+        ) or any(
+            os.path.exists(os.path.expanduser(path))
+            for path in ("~/.netrc", "~/_netrc")
+        ):
+            raise RuntimeError(
+                "SuperSearchRM requires an environment without netrc or proxy settings"
+            )
+
+        results = []
+        excluded = set(exclude_urls or ())
+        for query in queries:
+            with self._lock:
+                self.usage += 1
+            receipt = self._search(
+                query,
+                sources=("ddg", "arxiv"),
+                max_per_source=self.k,
+                deadline_seconds=self.deadline_seconds,
+            )
+            selected = self._results(receipt["results"], excluded)
+            excluded.update(item["url"] for item in selected)
+            results.extend(selected)
+            summary = {
+                "status": receipt["status"],
+                "sources": {s["name"]: s["status"] for s in receipt["sources"]},
+                "found": receipt["result_count"],
+                "returned": len(selected),
+            }
+            if self.on_coverage is not None:
+                self.on_coverage(query, summary)
+            elif summary["status"] in ("partial", "unavailable"):
+                logging.warning("SuperSearchRM coverage: %s", summary)
+        return results
