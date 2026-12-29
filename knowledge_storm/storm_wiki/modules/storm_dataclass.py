@@ -272,7 +272,7 @@ class StormArticle(Article):
             if len(references) > 0:
                 max_ref_num = max(references)
                 if max_ref_num > len(current_section_info_list):
-                    for i in range(len(current_section_info_list), max_ref_num + 1):
+                    for i in range(len(current_section_info_list) + 1, max_ref_num + 1):
                         current_section_content = current_section_content.replace(
                             f"[{i}]", ""
                         )
